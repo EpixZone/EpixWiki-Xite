@@ -199,7 +199,7 @@ async function navigate(frame, url) {
 async function editBody(page, frame, text) {
   await frame.locator('#editor-host .CodeMirror').waitFor({state: 'visible'});
   await frame.locator('#editor-host .CodeMirror').click();
-  await page.keyboard.press('Control+A');
+  await page.keyboard.press('ControlOrMeta+A');
   await page.keyboard.insertText(text);
 }
 
@@ -574,7 +574,7 @@ test('the media iframe path keeps wrapper-aware navigation and modifier links va
   const guide = frame.locator('#page-content a[href="?Page:guide"]');
   assert.equal(await guide.evaluate(link => link.href), origin + '/test-site/?Page:guide');
   const popupPromise = page.context().waitForEvent('page');
-  await guide.click({modifiers: ['Control']});
+  await guide.click({modifiers: ['ControlOrMeta']});
   const popup = await popupPromise;
   await popup.waitForURL(origin + '/test-site/?Page:guide');
   await popup.close();
