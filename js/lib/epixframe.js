@@ -631,7 +631,9 @@
         const label = content[1];
         hosts = [label + '.epix'];
         if (label.startsWith('epix1') && label.length > 20) hosts.push(label);
-      } else if (/^epix-epix1[a-z0-9]+\.localhost$/.test(url.hostname)) {
+      } else if (/^(?:epix-epix1[023456789acdefghjklmnpqrstuvwxyz]{38}|epix1[023456789acdefghjklmnpqrstuvwxyz]{58})\.localhost$/.test(url.hostname)) {
+        // Native addresses use all 63 characters of a DNS label. Only legacy
+        // addresses carry the extra epix- prefix on the node's content port.
         hosts = ['127.0.0.1', 'localhost', '[::1]'];
       } else {
         return [url.origin];

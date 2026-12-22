@@ -120,7 +120,7 @@ const server = http.createServer((req, res) => {
     }
     await select('rich');
     await button('bold').click();
-    await page.keyboard.press('Control+z');
+    await page.keyboard.press('ControlOrMeta+z');
     assert.equal(await value(),'alpha beta gamma','rich native undo');
     await select('rich');
     await page.evaluate(()=>{
