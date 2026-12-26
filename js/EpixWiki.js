@@ -14,7 +14,9 @@
       this.editing = false;
       this.saving = false;
       this.connected = false;
-      this.requestGeneration = 0;
+      this.viewWatch = null;
+      this.linkWatch = null;
+      this.connectionGeneration = 0;
       this.identityGeneration = 0;
       this.emptyRetries = 0;
       document.body.classList.toggle('embedded', window.parent !== window);
@@ -51,7 +53,11 @@
         event.preventDefault(); this.navigate('?Search:' + encodeURIComponent(el('search-input').value.trim()));
       });
       el('login').onclick = () => this.login();
-      el('retry-load').onclick = () => { this.emptyRetries = 0; this.onOpenWebsocket(); };
+      el('retry-load').onclick = () => {
+        this.emptyRetries = 0;
+        this.viewWatch?.refresh();
+        this.onOpenWebsocket();
+      };
       el('edit-page').onclick = () => this.startEdit();
       el('restore-page').onclick = () => this.startEdit(true);
       el('cancel-edit').onclick = () => this.cancelEdit();
@@ -66,6 +72,7 @@
     }
 
     async onOpenWebsocket() {
+      const connection = ++this.connectionGeneration;
       this.connected = true;
       clearTimeout(this.connectionTimer);
       text('connection-label', 'Connected to EpixNet');
@@ -73,21 +80,27 @@
       this.quiet('wrapperSetViewport', 'width=device-width, initial-scale=1');
       this.quiet('channelJoin', ['siteChanged']);
       this.command('serverInfo', {}).then(info => {
+        if (connection !== this.connectionGeneration) return;
         const theme = info && info.user_settings && info.user_settings.theme;
         if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
       }).catch(() => {});
       const generation = this.identityGeneration;
       try {
         const info = await this.command('siteInfo', {});
+        if (connection !== this.connectionGeneration) return;
         if (!info || typeof info !== 'object') throw new Error('Wiki information is still loading. Try again.');
         if (generation === this.identityGeneration) this.setSiteInfo(info);
         if (!this.started) { this.started = true; this.writeHistory('replace'); }
-        if (this.editing) { this.status('Reconnected. Your draft has been kept.'); this.checkForUpdate(); }
-        else await this.refresh();
-      } catch (error) { this.status(error.message || 'Could not load the wiki.', true); }
+        // EpixFrame already re-reads active subscriptions on every open.
+        if (this.editing) this.status('Reconnected. Your draft has been kept.');
+        else if (!this.viewWatch) this.watchView();
+      } catch (error) {
+        if (connection === this.connectionGeneration) this.status(error.message || 'Could not load the wiki.', true);
+      }
     }
 
     onCloseWebsocket() {
+      ++this.connectionGeneration;
       this.connected = false;
       text('connection-label', 'Reconnecting');
       el('connection-dot').classList.remove('connected');
@@ -104,19 +117,19 @@
         const event = Array.isArray(params.event) ? params.event[0] : '';
         const eventPath = Array.isArray(params.event) ? String(params.event[1] || '') : '';
         if (!this.started) return;
-        // The node pushes siteInfo on every peer or connection change. Only a
-        // content event, or the end of a sync, can change what this page shows.
-        const contentEvent = event === 'updated' || event === 'cert_changed' || event === 'file_done' && /\.json$/i.test(eventPath);
-        const wasSyncing = Number(before.tasks) > 0 || Number(before.bad_files) > 0;
-        const syncFinished = wasSyncing && Number(params.tasks) === 0 && Number(params.bad_files) === 0;
-        if (contentEvent || syncFinished) {
-          clearTimeout(this.updateTimer);
-          this.updateTimer = setTimeout(() => {
-            if (this.editing) this.checkForUpdate(); else this.refresh(true);
-          }, 180);
+        // EpixFrame handles JSON, delete, updated and site_done events.
+        // A node can also finish syncing without a final content event.
+        const contentEvent = ['updated', 'file_deleted', 'site_done'].includes(event) ||
+          event === 'file_done' && eventPath.endsWith('.json');
+        const syncFinished = this.syncing(before) && !this.syncing(this.site_info);
+        if (event === 'cert_changed' || (syncFinished && !contentEvent)) {
+          this.viewWatch?.refresh();
+          this.linkWatch?.refresh();
         }
       }
     }
+
+    syncing(info) { return Number(info.tasks) > 0 || Number(info.bad_files) > 0; }
 
     setSiteInfo(info) {
       if (!info || info.error) return;
@@ -130,6 +143,12 @@
       this.store.setSiteInfo(this.site_info);
       text('login', this.site_info.cert_user_id || 'Connect xID');
       if (identityChanged) this.updateQuota();
+      // Empty query rows can remain identical even as startup completes.
+      if (this.routeReady && this.route.kind === 'page' && !this.page && !this.editing &&
+          this.syncing(old) !== this.syncing(this.site_info)) {
+        this.status('');
+        this.renderPage(null);
+      }
     }
 
     async login() {
@@ -191,103 +210,111 @@
       }
       if (!allowed) { if (mode === 'pop') this.writeHistory('push'); return; }
       this.stopEdit();
-      clearTimeout(this.retryTimer); this.emptyRetries = 0;
       this.route = WikiRouter.parse(url);
       if (mode !== 'pop') this.writeHistory(mode);
       else this.history_state = {url: this.route.url, scrollTop: 0};
-      await this.refresh();
+      this.watchView();
     }
 
-    async refresh(background = false) {
-      if (this.editing || this.saving) return;
-      const generation = ++this.requestGeneration, route = this.route;
+    stopWatching() {
+      clearTimeout(this.retryTimer);
+      this.emptyRetries = 0;
+      this.viewWatch?.unsubscribe();
+      this.linkWatch?.unsubscribe();
+      this.viewWatch = this.linkWatch = null;
+    }
+
+    viewQuery(route) {
+      if (route.kind === 'page') return this.store.pageQuery(route.slug, route.revision);
+      if (route.kind === 'history') return this.store.historyQuery(route.slug);
+      if (route.kind === 'recent') return this.store.recentQuery();
+      return this.store.listQuery(route.kind === 'search' ? route.query : '');
+    }
+
+    watchView(published = null) {
+      this.stopWatching();
       this.routeReady = false;
-      if (!background) {
-        this.status('Loading ' + (route.kind === 'page' ? 'page' : 'wiki') + '...');
+      if (this.route.kind === 'new') return this.renderView(null);
+      if (published) this.renderView(published);
+      else {
+        this.status('Loading ' + (this.route.kind === 'page' ? 'page' : 'wiki') + '...');
         el('page-actions').hidden = true; el('revision-notice').hidden = true;
       }
-      try {
-        let data;
-        if (route.kind === 'new') data = null;
-        else if (route.kind === 'page') data = await this.store.readPage(route.slug, route.revision);
-        else if (route.kind === 'history') data = await this.store.history(route.slug);
-        else if (route.kind === 'recent') data = await this.store.recent();
-        else data = await this.store.listPages(route.kind === 'search' ? route.query : '');
-        if (generation !== this.requestGeneration || this.editing) return;
-        const syncing = Number(this.site_info.tasks) > 0 || Number(this.site_info.bad_files) > 0;
-        const renderKey = route.url + '\n' + this.fingerprint(data) + (data ? '' : '\n' + syncing);
-        if (background && renderKey === this.renderedKey) {
-          if (!data || Array.isArray(data) && !data.length) this.retryEmpty(generation);
-          return;
+      this.viewWatch = this.store.watch(this.viewQuery(this.route), data => {
+        // A successful publication can precede the local index update. Keep
+        // the signed revision visible while older snapshots catch up.
+        if (published) {
+          if (!data || data.date_added < published.date_added) return this.retryEmpty();
+          const same = data.id === published.id;
+          published = null;
+          if (same) {
+            clearTimeout(this.retryTimer);
+            this.emptyRetries = 0;
+            this.status('Revision published.');
+            return;
+          }
         }
-        const known = route.kind === 'page' && data ? await this.knownLinks(data.body) : null;
-        if (generation !== this.requestGeneration || this.editing) return;
-        this.routeReady = true;
-        this.renderedKey = renderKey;
-        this.status(''); el('contents').hidden = true; el('update-notice').hidden = true;
-        el('page-content').hidden = false; el('revision-notice').hidden = true;
-        el('page-actions').hidden = true;
-        text('page-meta', '');
-        document.querySelectorAll('[data-nav]').forEach(a => {
-          const active = a.dataset.nav === route.kind || a.dataset.nav === 'home' && route.kind === 'page' && route.slug === 'home';
-          a.classList.toggle('active', active); if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
-        });
-        if (route.kind === 'page') this.renderPage(data, known);
-        else if (route.kind === 'history') this.renderHistory(data);
-        else if (route.kind === 'recent') this.renderRecent(data);
-        else if (route.kind === 'new') { this.page = null; this.heading('New page', 'CONTRIBUTE'); this.startEdit(); }
-        else this.renderList(data);
-        document.title = el('page-title').textContent + ' | Epix Wiki';
-        this.quiet('wrapperSetTitle', document.title);
-        if (!this.innerLoadedSent) { this.innerLoadedSent = true; this.quiet('wrapperInnerLoaded', {}); }
-        if (!background && route.fragment) {
-          const anchor = document.getElementById('wiki-heading-' + route.fragment) || document.getElementById(route.fragment);
-          if (anchor && el('page-content').contains(anchor)) { anchor.scrollIntoView(); anchor.focus({preventScroll: true}); }
-        }
-        if (!data || Array.isArray(data) && !data.length) this.retryEmpty(generation);
-        else this.emptyRetries = 0;
-      } catch (error) {
-        if (generation !== this.requestGeneration) return;
-        el('page-actions').hidden = true;
-        this.status('Could not load this view. ' + (error.message || 'Please try again.'), true);
-        if (!background) el('page-content').innerHTML = '<div class="empty-state"><h2>We could not read the wiki yet</h2><p>Your page may still be syncing. Try again when the connection is ready.</p></div>';
-      }
+        this.renderView(data);
+      }, error => {
+        this.status('Could not load this view. ' + error.message, true);
+        if (!this.routeReady) el('page-content').innerHTML = '<div class="empty-state"><h2>We could not read the wiki yet</h2><p>Your page may still be syncing. Try again when the connection is ready.</p></div>';
+      });
     }
 
-    retryEmpty(generation) {
+    renderView(data) {
+      const initial = !this.routeReady, route = this.route;
+      clearTimeout(this.retryTimer);
+      // Reopening the socket replays both watches, even for identical rows.
+      // Preserve reading position and keep the existing link subscription.
+      if (!initial && route.kind === 'page' && this.page && data &&
+          Object.keys(data).every(key => data[key] === this.page[key])) {
+        this.status('');
+        return;
+      }
+      this.linkWatch?.unsubscribe();
+      this.linkWatch = null;
+      this.routeReady = true;
+      this.status(''); el('contents').hidden = true; el('update-notice').hidden = true;
+      el('page-content').hidden = false; el('revision-notice').hidden = true;
+      el('page-actions').hidden = true;
+      text('page-meta', '');
+      document.querySelectorAll('[data-nav]').forEach(a => {
+        const active = a.dataset.nav === route.kind || a.dataset.nav === 'home' && route.kind === 'page' && route.slug === 'home';
+        a.classList.toggle('active', active); if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+      });
+      if (route.kind === 'page') this.renderPage(data);
+      else if (route.kind === 'history') this.renderHistory(data);
+      else if (route.kind === 'recent') this.renderRecent(data);
+      else if (route.kind === 'new') { this.page = null; this.heading('New page', 'CONTRIBUTE'); this.startEdit(); }
+      else this.renderList(data);
+      document.title = el('page-title').textContent + ' | Epix Wiki';
+      this.quiet('wrapperSetTitle', document.title);
+      if (!this.innerLoadedSent) { this.innerLoadedSent = true; this.quiet('wrapperInnerLoaded', {}); }
+      if (initial && route.fragment) {
+        const anchor = document.getElementById('wiki-heading-' + route.fragment) || document.getElementById(route.fragment);
+        if (anchor && el('page-content').contains(anchor)) { anchor.scrollIntoView(); anchor.focus({preventScroll: true}); }
+      }
+      if (!data || Array.isArray(data) && !data.length) this.retryEmpty();
+      else this.emptyRetries = 0;
+    }
+
+    retryEmpty() {
       if (this.route.kind === 'new' || this.route.kind === 'search' || this.emptyRetries >= 6) return;
       clearTimeout(this.retryTimer);
-      this.retryTimer = setTimeout(() => {
-        if (generation === this.requestGeneration && !this.editing) this.refresh(true);
-      }, Math.min(15000, 700 * Math.pow(2, this.emptyRetries++)));
+      this.retryTimer = setTimeout(() => this.viewWatch?.refresh(), Math.min(15000, 700 * Math.pow(2, this.emptyRetries++)));
     }
 
     heading(title, kind) { text('page-title', title); text('page-kind', kind); }
 
-    // Identity of what a view shows, so an unchanged background re-query does not touch the DOM.
-    fingerprint(data) {
-      const one = page => page ? [page.id, page.date_added, page.clock, page.deleted, page.sign || '', page.directory || ''] : null;
-      return JSON.stringify(Array.isArray(data) ? data.map(one) : one(data));
-    }
-
-    // Resolve which [[links]] exist before rendering, so links do not change colour after paint.
-    async knownLinks(body) {
-      const names = [], pattern = /\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]/g;
-      let match;
-      while ((match = pattern.exec(String(body || '')))) { const slug = WikiRouter.slug(match[1]); if (slug) names.push(slug); }
-      if (!names.length || !this.store.existingSlugs) return null;
-      try { return await this.store.existingSlugs(names.slice(0, 100)); }
-      catch (_) { return null; }
-    }
     date(value) {
       if (!value) return 'Unknown date';
       const date = new Date(value < 100000000000 ? value * 1000 : value);
       return Number.isNaN(date.getTime()) ? 'Unknown date' : date.toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'});
     }
     author(page) { return page.cert_user_id || page.author || 'Contributor'; }
-    renderMarkdown(body, known) { return WikiMarkdown.render(body, known); }
+    renderMarkdown(body) { return WikiMarkdown.render(body); }
 
-    renderPage(page, known) {
+    renderPage(page) {
       this.page = page;
       const route = this.route;
       this.heading(page ? page.title : WikiRouter.title(route.slug), route.slug === 'home' ? 'KNOWLEDGE, TOGETHER' : 'WIKI PAGE');
@@ -295,7 +322,7 @@
       el('page-actions').hidden = !!route.revision && !page;
       text('edit-page', page ? 'Edit page' : 'Create page');
       if (!page) {
-        const syncing = Number(this.site_info.tasks) > 0 || Number(this.site_info.bad_files) > 0;
+        const syncing = this.syncing(this.site_info);
         el('page-content').innerHTML = '<div class="empty-state"><span class="empty-symbol" aria-hidden="true">▤</span><h2>' + (route.revision ? 'Revision not found' : syncing ? 'This wiki is still syncing' : 'This page has not been written yet') + '</h2><p>' + (route.revision ? 'This revision may not have arrived yet. You can return to the current page.' : syncing ? 'Pages will appear here as they arrive. There is no need to refresh.' : 'Start with what you know. Add a page and help grow this shared resource.') + '</p>' + (route.revision ? '<a class="button subtle" href="' + WikiRouter.page(route.slug) + '">View latest</a>' : '') + '</div>';
         el('edit-page').disabled = syncing;
         if (syncing) this.status('Waiting for wiki data. This page will update automatically.');
@@ -303,14 +330,14 @@
       }
       el('edit-page').disabled = false;
       text('page-meta', 'Updated ' + this.date(page.date_added) + ' · ' + this.author(page));
-      el('page-content').innerHTML = this.renderMarkdown(page.body, known);
+      el('page-content').innerHTML = this.renderMarkdown(page.body);
       if (route.revision) {
         el('revision-notice').hidden = false;
         el('current-version').href = WikiRouter.page(route.slug);
         text('edit-page', 'Edit from this revision');
       }
       this.renderContents();
-      if (!known) this.markMissingLinks(this.requestGeneration);
+      this.watchLinks();
     }
 
     renderContents() {
@@ -319,15 +346,25 @@
       el('contents').innerHTML = '<div class="sidebar-label">ON THIS PAGE</div>' + headings.map(h => '<a href="#' + encodeURIComponent(h.id) + '" class="level-' + h.tagName.toLowerCase() + '">' + escape(h.textContent) + '</a>').join('');
     }
 
-    async markMissingLinks(generation) {
-      const links = Array.from(el('page-content').querySelectorAll('[data-wiki-page]'));
-      if (!links.length || !this.store.existingSlugs) return;
-      try {
-        const slugs = await this.store.existingSlugs(links.map(a => WikiRouter.slug(a.dataset.wikiPage)));
-        if (generation !== this.requestGeneration || this.editing) return;
-        const known = new Set(slugs);
-        links.forEach(a => { if (!known.has(WikiRouter.slug(a.dataset.wikiPage))) { a.classList.add('missing-page'); a.title = 'Create ' + a.dataset.wikiPage; } });
-      } catch (_) { /* A link remains usable when its existence is unknown. */ }
+    // A newly created link target need not change the page that links to
+    // it. Watch the distinct targets in one bounded query, without repainting
+    // the article or treating failed reads as missing pages.
+    watchLinks() {
+      const links = Array.from(el('page-content').querySelectorAll('a[data-wiki-page]'));
+      const unique = new Set(links.map(link => WikiRouter.slug(link.dataset.wikiPage)).filter(Boolean));
+      const query = this.store.slugsQuery([...unique].slice(0, 100));
+      if (!query) return;
+      const slugs = new Set(query.params);
+      this.linkWatch = this.store.watch(query, known => {
+        for (const link of links) {
+          const slug = WikiRouter.slug(link.dataset.wikiPage);
+          if (!slugs.has(slug)) continue;
+          const missing = !known.has(slug);
+          link.classList.toggle('missing-page', missing);
+          if (missing) link.title = 'Create ' + link.dataset.wikiPage;
+          else link.removeAttribute('title');
+        }
+      }, () => { /* Links remain usable while the index is unavailable. */ });
     }
 
     renderHistory(pages) {
@@ -355,10 +392,19 @@
 
     startEdit(restore = false) {
       if (!this.routeReady || this.editing || this.saving) return;
-      clearTimeout(this.retryTimer); ++this.requestGeneration;
+      this.stopWatching();
       this.editing = true; this.editBase = this.page ? this.page.id : null;
       document.body.classList.add('editing');
       this.editSlug = this.route.kind === 'new' ? null : this.route.slug;
+      // Even when restoring a historical revision, check the current page.
+      // Incoming rows only control the notice. Save checks again separately.
+      if (this.editSlug) {
+        this.viewWatch = this.store.watch(this.store.pageQuery(this.editSlug), latest => {
+          if (!this.saving && !this.store.pendingPublish) {
+            el('update-notice').hidden = !latest || latest.id === this.editBase;
+          }
+        }, () => { /* A read failure must never interrupt a draft. */ });
+      }
       el('edit-panel').hidden = false; el('page-content').hidden = true;
       el('page-actions').hidden = true; el('contents').hidden = true; el('revision-notice').hidden = true;
       el('edit-title').value = this.page ? this.page.title : this.editSlug ? WikiRouter.title(this.editSlug) : '';
@@ -391,16 +437,7 @@
     async cancelEdit() {
       if (!(await this.canLeave())) return;
       this.stopEdit();
-      if (this.route.kind === 'new') this.navigate('?Index'); else this.refresh();
-    }
-
-    async checkForUpdate() {
-      if (!this.editing || this.saving || !this.editSlug) return;
-      const generation = this.requestGeneration, slug = this.editSlug;
-      try {
-        const latest = await this.store.readPage(slug);
-        if (this.editing && generation === this.requestGeneration && latest && latest.id !== this.editBase) el('update-notice').hidden = false;
-      } catch (_) { /* Connection errors never replace a draft. */ }
+      if (this.route.kind === 'new') this.navigate('?Index'); else this.watchView();
     }
 
     setSaving(saving) {
@@ -435,9 +472,7 @@
         this.setSiteInfo(this.store.siteInfo);
         this.stopEdit(); this.route = WikiRouter.parse(WikiRouter.page(page.slug));
         this.writeHistory('push');
-        // Render the successful signed record immediately, without an index race.
-        ++this.requestGeneration; this.routeReady = true; this.renderedKey = null; this.renderPage(page);
-        document.title = page.title + ' | Epix Wiki'; this.quiet('wrapperSetTitle', document.title);
+        this.watchView(page);
         this.status('Revision published.'); this.updateQuota();
       } catch (error) {
         this.status(error.saved ? 'This revision is saved locally, but has not been published. ' + (error.message || '') + ' Use Retry publish.' : 'Could not save your revision. ' + (error.message || 'Try again.'));

@@ -241,6 +241,81 @@ test('first load renders when the initial database is populated later', async t 
   assert.equal(await frame.locator('#page-title').innerText(), 'Home');
 });
 
+test('link arrivals and removals update an unchanged article, then its next revision replaces it', async t => {
+  const {page, frame, scenario} = await open(t);
+  const target = frame.locator('#page-content a[href="?Page:missing-page"]');
+  await frame.locator('a.missing-page[href="?Page:missing-page"]').waitFor();
+  await target.evaluate(link => { link.dataset.original = 'true'; });
+  const before = scenario.queryCount;
+  await page.evaluate(() => sendEvent('wrapperOpenedWebsocket'));
+  await page.waitForFunction(count => commands.filter(c => c.cmd === 'dbQuery').length >= count, before + 2);
+  scenario.addRecord(record('arrived', 'missing-page', 'New page', 'Linked content', 20));
+  await event(page, {event: ['site_done']});
+  await frame.locator('a[href="?Page:missing-page"]:not(.missing-page)').waitFor();
+  assert.equal(await target.getAttribute('title'), null);
+  scenario.db.exec("DELETE FROM pages WHERE id = 'arrived'");
+  await event(page, {event: ['file_deleted', 'data/users/alice/pages.json']});
+  await frame.locator('a.missing-page[href="?Page:missing-page"]').waitFor();
+  assert.equal(await target.getAttribute('data-original'), 'true', 'preserve the article DOM when only a linked page changed');
+  scenario.addRecord(record('changed', 'home', 'Revised', 'New article text', 21));
+  await event(page, {event: ['file_done', 'data/users/alice/pages.json']});
+  await content(frame, 'New article text');
+  assert.equal(await frame.locator('#page-title').innerText(), 'Revised');
+});
+
+test('only the active list watches new rows, including when a search starts empty', async t => {
+  const {page, frame, scenario} = await open(t, {route:'?Index'});
+  await content(frame, 'A guide to EDX');
+  scenario.addRecord(record('index', 'tutorial', 'Tutorial', 'Follow along', 10));
+  await event(page, {event: ['updated']});
+  await content(frame, 'Tutorial');
+  await navigate(frame, '?Recent');
+  await content(frame, 'Tutorial');
+  scenario.addRecord(record('latest', 'second', 'Follow-up', 'Second article', 11));
+  await event(page, {event: ['updated']});
+  await content(frame, 'Follow-up');
+  await navigate(frame, '?Page:home&History');
+  await frame.locator('#page-content .revision-list li').nth(1).waitFor();
+  scenario.addRecord({...record('new-home', 'home', 'Home', 'Replacement', 12), summary:'Expand introduction'});
+  await event(page, {event: ['updated']});
+  await content(frame, 'Expand introduction');
+  await navigate(frame, '?Search:penguins');
+  await content(frame, 'No matching pages');
+  const before = scenario.queryCount;
+  scenario.addRecord(record('result', 'birds', 'Birds', 'Penguins of Antarctica', 13));
+  await event(page, {event: ['file_done', 'img/logo.png']});
+  await event(page, {event: ['site_done']});
+  await content(frame, 'Penguins of Antarctica');
+  assert.equal(scenario.queryCount, before + 1, 'old views and non-JSON files must not cause extra reads');
+  const query = scenario.commands.filter(c => c.cmd === 'dbQuery').at(-1);
+  assert.deepEqual(query.params[1], ['%penguins%', '%penguins%', '%penguins%']);
+});
+
+test('hidden views catch up on return and reconnect once without a second subscription', async t => {
+  const {page, frame, scenario} = await open(t, {route:'?Page:orphan'});
+  await content(frame, 'A page without incoming links');
+  const hide = hidden => frame.locator('body').evaluate((_, hidden) => {
+    Object.defineProperty(document, 'hidden', {configurable:true, value:hidden});
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  const before = scenario.queryCount;
+  await hide(true);
+  scenario.addRecord(record('background', 'orphan', 'Orphan', 'While hidden', 40));
+  await event(page, {event: ['updated']});
+  await delay(400);
+  assert.equal(scenario.queryCount, before);
+  await hide(false);
+  await content(frame, 'While hidden');
+  assert.equal(scenario.queryCount, before + 1);
+  await page.evaluate(() => sendEvent('wrapperClosedWebsocket'));
+  await frame.locator('#connection-label').filter({hasText:'Reconnecting'}).waitFor({state:'attached'});
+  scenario.addRecord(record('reconnect', 'orphan', 'Orphan', 'Missed during outage', 41));
+  await page.evaluate(() => sendEvent('wrapperOpenedWebsocket'));
+  await content(frame, 'Missed during outage');
+  await delay(400);
+  assert.equal(scenario.queryCount, before + 2);
+});
+
 test('internal links, index, history, old revisions and browser history work', async t => {
   const {page, frame} = await open(t);
   await content(frame, 'Welcome to our wiki');
@@ -349,6 +424,31 @@ test('reader and editor remain usable at a narrow mobile width', async t => {
   assert.equal(await overflow(), false, 'Editing layout fits the viewport');
   assert.equal(await frame.locator('#save-page').isVisible(), true);
   await screenshot(page, 'mobile-editor');
+});
+
+test('an older database snapshot cannot roll back a just-published page', async t => {
+  const {page, frame, scenario} = await open(t, {route:'?Page:orphan'});
+  await content(frame, 'A page without incoming links.');
+  await frame.locator('#edit-page').click();
+  await editBody(page, frame, 'Newly published article');
+  const initial = scenario.records.length;
+  const command = scenario.command.bind(scenario);
+  let indexing = true;
+  scenario.command = message => {
+    if (indexing && scenario.records.length > initial && message.cmd === 'dbQuery' && Array.isArray(message.params)) {
+      return [record('stale', 'orphan', 'Orphan', 'Delayed old snapshot', 2)];
+    }
+    return command(message);
+  };
+  await frame.locator('#save-page').click();
+  await content(frame, 'Newly published article');
+  await page.waitForFunction(() => document.querySelector('#site').contentWindow.Page.emptyRetries > 0);
+  assert.equal(await frame.locator('#page-content').innerText(), 'Newly published article');
+  indexing = false;
+  const last = scenario.records.at(-1);
+  scenario.addRecord(record('next', 'orphan', 'Orphan', 'Following change', last.date_added - epoch + 5));
+  await event(page, {event: ['updated']});
+  await content(frame, 'Following change');
 });
 
 test('save writes an EDX signed revision and retains the draft when publishing fails', async t => {
