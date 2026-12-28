@@ -27,7 +27,9 @@ The Wiki follows the current EpixTalk, EpixPost, and EpixBlog data path:
 
 The first save retains any existing local signed records, including a file not yet declared as a merge file. Each subsequent revision uses its own key, so an edit never replaces earlier history. The existing 3 MB per-user merge-file quota still applies. The node enforces file rules and ownership.
 
-Startup waits for site information and retries transient database failures. File events, reconnects, and a bounded empty-result retry recover when indexing finishes after the shell loads. Missing content and failed queries have separate states.
+EpixFrame’s `watchDbQuery` keeps the open article, history, index, search results or recent changes current. A separate query checks up to 100 distinct wiki link targets on the current page. The watches pause while hidden, catch up on return or reconnect, and stop when you leave the view. In the editor, incoming changes can show a notice but cannot overwrite the draft. Publishing checks the latest revision again before signing.
+
+Startup waits for site information and retries transient database failures. A bounded retry handles a late first index or a just-published revision. Missing content and failed queries have separate states.
 
 ## Source layout
 

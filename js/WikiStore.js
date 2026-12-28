@@ -114,20 +114,43 @@
       });
     }
 
-    async readPage(slug, revision) {
+    // Rendering and one-time reads use the same predicates and normalization.
+    // In particular, conflict detection must always read the current index.
+    async read({sql, params, decode}) {
+      return decode(await this.query(sql, params));
+    }
+
+    watch({sql, params, decode}, onResult, onError) {
+      const {timeout, retries, retryDelay} = this.options;
+      return this.frame.watchDbQuery(sql, params, rows => onResult(decode(rows)), {
+        timeout, retries, retryDelay: attempt => retryDelay * Math.pow(2, attempt - 1),
+        onError: error => onError(this.error(error?.error || error?.message || "The wiki database is still loading.", "dbQuery"))
+      });
+    }
+
+    readPage(slug, revision) { return this.read(this.pageQuery(slug, revision)); }
+    listPages(search) { return this.read(this.listQuery(search)); }
+    history(slug) { return this.read(this.historyQuery(slug)); }
+    recent(limit) { return this.read(this.recentQuery(limit)); }
+
+    pageQuery(slug, revision) {
       const params = [String(slug)];
       let query;
       if (revision) {
         params.push(String(revision));
         query = this.baseQuery() + " WHERE p.slug = ? AND p.id = ?";
       } else query = this.liveQuery("p.slug = ?") + "SELECT * FROM live";
-      const rows = await this.query(query + " ORDER BY " + this.orderBy() + " LIMIT 1", params);
-      if (!rows.length) return null;
-      const page = this.normalize(rows[0]);
-      return page.deleted && !revision ? null : page;
+      return {
+        sql: query + " ORDER BY " + this.orderBy() + " LIMIT 1", params,
+        decode: rows => {
+          if (!rows.length) return null;
+          const page = this.normalize(rows[0]);
+          return page.deleted && !revision ? null : page;
+        }
+      };
     }
 
-    async listPages(search) {
+    listQuery(search) {
       const text = String(search || "").trim();
       // Search current revisions only, never stale matching history bodies.
       let query = this.liveQuery() + ", ranked AS (SELECT *, " +
@@ -139,36 +162,43 @@
         query += " AND (slug LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')";
         params.push(needle, needle, needle);
       }
-      const rows = await this.query(query + " ORDER BY " + this.orderBy(), params);
-      return rows.map(row => this.normalize(row));
+      return {sql: query + " ORDER BY " + this.orderBy(), params, decode: rows => rows.map(row => this.normalize(row))};
     }
 
     async existingSlugs(slugs) {
+      const query = this.slugsQuery(slugs);
+      return query ? this.read(query) : new Set();
+    }
+
+    slugsQuery(slugs) {
       const unique = Array.from(new Set(slugs.map(slug => String(slug)).filter(Boolean)));
       if (unique.length > 100) throw this.error("Check at most 100 wiki links at a time.", "validation");
-      if (!unique.length) return new Set();
+      if (!unique.length) return null;
       const query = this.liveQuery("p.slug IN (" + unique.map(() => "?").join(",") + ")") +
         "SELECT DISTINCT slug FROM live";
-      const rows = await this.query(query, unique);
-      return new Set(rows.map(row => row.slug));
+      return {sql: query, params: unique, decode: rows => new Set(rows.map(row => row.slug))};
     }
 
-    async history(slug) {
-      const rows = await this.query(this.baseQuery() + " WHERE p.slug = ? ORDER BY " + this.orderBy(), [String(slug)]);
-      const seen = new Set();
-      return rows.map(row => this.normalize(row)).filter(page => {
-        if (seen.has(page.id)) return false;
-        seen.add(page.id);
-        return true;
-      });
+    historyQuery(slug) {
+      return {
+        sql: this.baseQuery() + " WHERE p.slug = ? ORDER BY " + this.orderBy(),
+        params: [String(slug)],
+        decode: rows => {
+          const seen = new Set();
+          return rows.map(row => this.normalize(row)).filter(page => {
+            if (seen.has(page.id)) return false;
+            seen.add(page.id);
+            return true;
+          });
+        }
+      };
     }
 
-    async recent(limit = 100) {
+    recentQuery(limit = 100) {
       const query = "WITH source AS (" + this.baseQuery() + "), revisions AS (SELECT *, " +
         "ROW_NUMBER() OVER (PARTITION BY id ORDER BY " + this.orderBy() + ") AS revision_rank FROM source) " +
         "SELECT * FROM revisions WHERE revision_rank = 1 ORDER BY " + this.orderBy() + " LIMIT ?";
-      const rows = await this.query(query, [Math.max(1, Math.min(100, Number(limit) || 100))]);
-      return rows.map(row => this.normalize(row));
+      return {sql: query, params: [Math.max(1, Math.min(100, Number(limit) || 100))], decode: rows => rows.map(row => this.normalize(row))};
     }
 
     identity(info) {
